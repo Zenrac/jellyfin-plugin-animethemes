@@ -11,12 +11,12 @@ public enum RelatedAnimeMode
     None,
 
     /// <summary>
-    /// Also the later TV seasons of the same show (season 2, Part 2, II...).
+    /// Also all regular TV and TV_SHORT seasons of the same show, including earlier seasons.
     /// </summary>
     LaterSeasons,
 
     /// <summary>
-    /// Also the later seasons, movies, OVAs, ONAs and specials of the same show.
+    /// Also all regular TV and TV_SHORT seasons, movies, OVAs, ONAs and specials of the same show.
     /// </summary>
     LaterSeasonsAndSpecials
 }

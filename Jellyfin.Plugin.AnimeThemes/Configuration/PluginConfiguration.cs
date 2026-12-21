@@ -54,8 +54,8 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool ForceSync { get; set; }
 
     /// <summary>
-    /// Gets or sets which other anime of the same AnimeThemes series (later seasons, movies...) add their themes to a
-    /// series in the library.
+    /// Gets or sets which other anime of the same TVDB show (all TV seasons, and optionally movies, OVAs, ONAs and
+    /// specials) add their themes to a series in the library.
     /// </summary>
     public RelatedAnimeMode RelatedAnime { get; set; }
 

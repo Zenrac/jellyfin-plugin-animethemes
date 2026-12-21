@@ -80,6 +80,14 @@ public abstract class BaseThemeSearchTask
             applicable);
         // @formatter:on
 
+        var seasons = configuration.RelatedAnime != RelatedAnimeMode.None || configuration.SeasonThemes || configuration.ForceSync
+            ? GetApplicableSeasons(applicable)
+            : new List<Season>();
+        var seriesById = items.OfType<Series>().ToDictionary(series => series.Id);
+        var tvdbSeriesIdsBySeries = configuration.RelatedAnime != RelatedAnimeMode.None
+            ? GetTvdbSeriesIdsBySeries(seasons, seriesById)
+            : new Dictionary<Guid, IReadOnlySet<string>>();
+
         // Get the anime objects in chunks
         var withoutAniDb = items.Where(it => !_downloader.HasAniDbId(it)).ToList();
         if (withoutAniDb.Count > 0)
@@ -109,7 +117,12 @@ public abstract class BaseThemeSearchTask
             var chunk = chunks[index];
             try
             {
-                await foreach (var itemWithAnime in _downloader.ResolveItems(chunk, configuration, cancellationToken, libraryAniDbIds).ConfigureAwait(false))
+                await foreach (var itemWithAnime in _downloader.ResolveItems(
+                    chunk,
+                    configuration,
+                    cancellationToken,
+                    libraryAniDbIds,
+                    tvdbSeriesIdsBySeries).ConfigureAwait(false))
                 {
                     itemsWithAnime.Add(itemWithAnime);
                 }
@@ -137,6 +150,10 @@ public abstract class BaseThemeSearchTask
             }
         }
 
+        var canCleanObsoleteThemes = !configuration.ForceSync
+            || configuration.RelatedAnime == RelatedAnimeMode.None
+            || _downloader.HasAniBridgePlacements;
+
         var found = itemsWithAnime.Select(it => it.Item.Id).ToHashSet();
         var notFound = lookedUp.Where(it => !found.Contains(it.Id)).ToList();
         if (notFound.Count > 0)
@@ -158,7 +175,12 @@ public abstract class BaseThemeSearchTask
         {
             try
             {
-                await _downloader.HandleAsync(item.Item, item.Anime, configuration, ct).ConfigureAwait(false);
+                await _downloader.HandleAsync(
+                    item.Item,
+                    item.Anime,
+                    configuration,
+                    ct,
+                    canCleanObsoleteThemes && item.CanCleanObsoleteThemes).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -178,7 +200,7 @@ public abstract class BaseThemeSearchTask
             }
         }).ConfigureAwait(false);
 
-        await ProcessSeasonsAsync(applicable, itemsWithAnime, configuration, cancellationToken).ConfigureAwait(false);
+        await ProcessSeasonsAsync(seasons, itemsWithAnime, configuration, canCleanObsoleteThemes, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation("Ending theme search ({Count})", count);
     }
@@ -187,26 +209,105 @@ public abstract class BaseThemeSearchTask
     /// Gives each season its own themes (option "Themes per season"), or removes them when the option is off and
     /// "Enforce conformity" is on.
     /// </summary>
-    private async Task ProcessSeasonsAsync(List<BaseItem> applicable, List<ItemWithAnime> itemsWithAnime, PluginConfiguration configuration, CancellationToken cancellationToken)
+    private List<Season> GetApplicableSeasons(List<BaseItem> applicable)
     {
-        if (!configuration.SeasonThemes && !configuration.ForceSync)
-        {
-            return;
-        }
-
         // @formatter:off
-        var seasons = _libraryManager.GetItemList(
+        return _libraryManager.GetItemList(
             new InternalItemsQuery
             {
                 IncludeItemTypes = [BaseItemKind.Season],
                 IsVirtualItem = false,
                 Recursive = true,
             },
-            applicable).OfType<Season>().Where(s => !string.IsNullOrEmpty(s.Path)).ToList();
+            applicable).OfType<Season>().ToList();
         // @formatter:on
+    }
+
+    private IReadOnlyDictionary<Guid, IReadOnlySet<string>> GetTvdbSeriesIdsBySeries(
+        IEnumerable<Season> seasons,
+        IReadOnlyDictionary<Guid, Series> seriesById)
+    {
+        var showIdsBySeries = seriesById.Keys.ToDictionary(
+            id => id,
+            _ => new HashSet<string>(StringComparer.Ordinal));
+        foreach (var series in seriesById.Values)
+        {
+            if (TryGetTvdbShowId(series, out var tvdbId))
+            {
+                showIdsBySeries[series.Id].Add(tvdbId.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        var malFallbackCount = 0;
+        foreach (var season in seasons)
+        {
+            if (!seriesById.TryGetValue(season.SeriesId, out var series)
+                || TryGetTvdbShowId(series, out _))
+            {
+                continue;
+            }
+
+            if (season.TryGetProviderId("MyAnimeList", out var rawMalId)
+                && int.TryParse(rawMalId, NumberStyles.None, CultureInfo.InvariantCulture, out var malId)
+                && malId > 0)
+            {
+                var mappedShowIds = _downloader.GetTvdbSeasonsForMalId(malId)
+                    .Select(mapped => mapped.SeriesKey)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+                if (mappedShowIds.Length > 0)
+                {
+                    showIdsBySeries[series.Id].UnionWith(mappedShowIds);
+                    malFallbackCount++;
+                }
+            }
+        }
+
+        if (malFallbackCount > 0)
+        {
+            _logger.LogInformation("AniBridge used MAL as a fallback for {Count} Jellyfin seasons whose parent series has no TVDB id", malFallbackCount);
+        }
+
+        return showIdsBySeries
+            .Where(pair => pair.Value.Count > 0)
+            .ToDictionary(pair => pair.Key, pair => (IReadOnlySet<string>)pair.Value);
+    }
+
+    private static bool TryGetTvdbShowId(Series series, out int tvdbId)
+    {
+        tvdbId = 0;
+        if (series.TryGetProviderId("Tvdb", out var seriesTvdbId)
+            && int.TryParse(seriesTvdbId, NumberStyles.None, CultureInfo.InvariantCulture, out tvdbId)
+            && tvdbId > 0)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private async Task ProcessSeasonsAsync(
+        List<Season> seasons,
+        List<ItemWithAnime> itemsWithAnime,
+        PluginConfiguration configuration,
+        bool canCleanObsoleteThemes,
+        CancellationToken cancellationToken)
+    {
+        if (!configuration.SeasonThemes && !configuration.ForceSync)
+        {
+            return;
+        }
+
+        seasons = seasons.Where(season => !string.IsNullOrEmpty(season.Path)).ToList();
 
         if (!configuration.SeasonThemes)
         {
+            if (!canCleanObsoleteThemes)
+            {
+                _logger.LogWarning("Season theme cleanup skipped because AniBridge mappings are unavailable");
+                return;
+            }
+
             var cleaned = 0;
             foreach (var season in seasons)
             {
@@ -264,7 +365,7 @@ public abstract class BaseThemeSearchTask
             var season = byId[entry.SeasonId];
             try
             {
-                await _downloader.HandleAsync(season, entry.Anime, configuration, ct).ConfigureAwait(false);
+                await _downloader.HandleAsync(season, entry.Anime, configuration, ct, canCleanObsoleteThemes).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {

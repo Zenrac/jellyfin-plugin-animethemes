@@ -8,4 +8,5 @@ namespace Jellyfin.Plugin.AnimeThemes.Models;
 /// </summary>
 /// <param name="Item">BaseItem object.</param>
 /// <param name="Anime">Anime object.</param>
-public sealed record ItemWithAnime(BaseItem Item, ReadOnlyCollection<Anime> Anime);
+/// <param name="CanCleanObsoleteThemes">Whether obsolete themes can be safely removed for this item.</param>
+public sealed record ItemWithAnime(BaseItem Item, ReadOnlyCollection<Anime> Anime, bool CanCleanObsoleteThemes = true);

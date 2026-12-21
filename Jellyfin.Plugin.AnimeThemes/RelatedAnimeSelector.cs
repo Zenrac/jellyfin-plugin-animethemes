@@ -1,107 +1,75 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
-using System.Text.RegularExpressions;
 using Jellyfin.Plugin.AnimeThemes.Configuration;
 using Jellyfin.Plugin.AnimeThemes.Models;
 
 namespace Jellyfin.Plugin.AnimeThemes;
 
 /// <summary>
-/// Picks, among the anime of the same AnimeThemes series, the later entries of the same show.
+/// Selects entries of the same TVDB show from an AnimeThemes series.
 /// </summary>
-/// <remarks>
-/// An AnimeThemes series is a whole franchise: besides the seasons it holds spin-offs (Railgun next to Index,
-/// Vigilantes next to My Hero Academia), crossovers (Isekai Quartet) and remakes. A related anime is kept only when
-/// its romaji title starts with the base title of the library's anime (without season markers or subtitle), it
-/// premiered the same year or later, and its format is wanted by the mode. On 217 series of a real library this kept
-/// every later season and none of the spin-offs and crossovers listed above.
-/// </remarks>
-public static class RelatedAnimeSelector
+internal static class RelatedAnimeSelector
 {
-    private static readonly TimeSpan _regexTimeout = TimeSpan.FromSeconds(1);
-
-    // Season markers at the end of a title: "2nd Season", "Season 2", "Part 2", "II", "2", "Final Season"...
-    private static readonly Regex _seasonMarker = new(
-        @"\s+((1st|2nd|3rd|[4-9]th|first|second|third|final)\s+(season|cour)\b.*|season\s*\d+.*|part\s*\d+.*|(ii|iii|iv|v|vi|[1-9])\s*)$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
-        _regexTimeout);
-
-    // A subtitle after ": ", "! " or "? ", and a trailing "!" or "?": "Mushoku Tensei: Isekai Ittara Honki Dasu".
-    private static readonly Regex _subtitle = new(@"([:!?]\s.*|[!?]+)$", RegexOptions.CultureInvariant, _regexTimeout);
-
-    private static readonly Regex _titleSuffix = new(@"\s+\((?:(?<year>\d{4})|TV)\)(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, _regexTimeout);
-
-    private static readonly Regex _spaces = new(@"\s+", RegexOptions.CultureInvariant, _regexTimeout);
-
     private static readonly HashSet<string> _seasonFormats = new(StringComparer.Ordinal) { "TV", "TV_SHORT" };
+    private static readonly HashSet<string> _specialFormats = new(StringComparer.Ordinal) { "MOVIE", "OVA", "ONA", "SPECIAL" };
 
     /// <summary>
-    /// Selects the members of the anime's series that are later entries of the same show.
+    /// Selects all mapped seasons, and optionally specials, of the same TVDB show.
     /// </summary>
     /// <param name="anime">The anime found for the library item.</param>
     /// <param name="members">The members of the anime's series.</param>
     /// <param name="mode">Which kinds of entries to keep.</param>
     /// <param name="libraryAniDbIds">AniDB IDs of all the library's items: those have their own themes already.</param>
+    /// <param name="libraryTvdbSeriesIds">TVDB show IDs attached to the library series.</param>
+    /// <param name="placements">AniBridge TVDB show and season placements keyed by AniDB ID.</param>
     /// <returns>The related anime to add, each once.</returns>
-    public static IEnumerable<SeriesMember> Select(Anime anime, IEnumerable<SeriesMember> members, RelatedAnimeMode mode, IReadOnlySet<int> libraryAniDbIds)
+    internal static IEnumerable<SeriesMember> Select(
+        Anime anime,
+        IEnumerable<SeriesMember> members,
+        RelatedAnimeMode mode,
+        IReadOnlySet<int> libraryAniDbIds,
+        IReadOnlySet<string> libraryTvdbSeriesIds,
+        IReadOnlyDictionary<int, AniBridgeAnimePlacement> placements)
     {
-        if (mode == RelatedAnimeMode.None)
-        {
-            return [];
-        }
-
-        var prefix = BaseTitle(anime.Name);
-        var titleYear = GetTitleYear(anime.Name);
-        if (prefix.Length == 0)
+        if (mode == RelatedAnimeMode.None
+            || anime.AniDbId is not { } mainAniDbId
+            || !placements.TryGetValue(mainAniDbId, out var mainPlacement)
+            || !libraryTvdbSeriesIds.Contains(mainPlacement.SeriesKey))
         {
             return [];
         }
 
         return members
             .Where(m => m.Id != anime.Id)
-            .Where(m => m.AniDbId is { } id && !libraryAniDbIds.Contains(id))
-            .Where(m => mode == RelatedAnimeMode.LaterSeasonsAndSpecials || (m.Format is { } format && _seasonFormats.Contains(format)))
-            .Where(m => anime.Year is not { } year || m.Year is not { } memberYear || memberYear >= year)
-            .Where(m =>
-            {
-                if (titleYear is not { } year)
-                {
-                    return true;
-                }
-
-                return m.Year is { } memberYear && memberYear >= year;
-            })
-            .Where(m => Normalize(m.Name).StartsWith(prefix, StringComparison.Ordinal))
+            .Where(m => m.AniDbId is { } id
+                && !libraryAniDbIds.Contains(id)
+                && placements.TryGetValue(id, out var placement)
+                && placement.SeriesKey == mainPlacement.SeriesKey
+                && IsIncludedCandidate(m, placement, mode))
             .DistinctBy(m => m.Id);
     }
 
-    /// <summary>
-    /// Gets the part of a title shared by all the seasons of a show: lower case, without season marker and subtitle.
-    /// </summary>
-    /// <param name="title">A romaji title.</param>
-    /// <returns>The base title.</returns>
-    public static string BaseTitle(string title)
-    {
-        var withoutSeason = _seasonMarker.Replace(Normalize(title), string.Empty).Trim();
-        var withoutSubtitle = _subtitle.Replace(withoutSeason, string.Empty).Trim();
+    internal static IEnumerable<SeriesMember> FindUnmappedCandidates(
+        IEnumerable<SeriesMember> members,
+        RelatedAnimeMode mode,
+        IReadOnlySet<int> libraryAniDbIds,
+        IReadOnlyDictionary<int, AniBridgeAnimePlacement> placements)
+        => members
+            .Where(member => IsCandidateFormat(member.Format, mode)
+                && member.AniDbId is { } id
+                && !libraryAniDbIds.Contains(id)
+                && !placements.ContainsKey(id))
+            .DistinctBy(member => member.Id);
 
-        // "IS: Infinite Stratos" would become "is", a prefix of too many titles: keep the subtitle then.
-        return withoutSubtitle.Length >= 4 || withoutSubtitle.Length == withoutSeason.Length ? withoutSubtitle : withoutSeason;
-    }
+    private static bool IsIncludedCandidate(SeriesMember member, AniBridgeAnimePlacement placement, RelatedAnimeMode mode)
+        => member.Format is { } format
+            && ((_seasonFormats.Contains(format) && placement.RegularSeasonNumbers.Any(season => season >= 1))
+                || (mode == RelatedAnimeMode.LaterSeasonsAndSpecials && _specialFormats.Contains(format)));
 
-    private static int? GetTitleYear(string title)
-    {
-        var match = _titleSuffix.Match(title.Trim());
-        return match.Success && int.TryParse(match.Groups["year"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var year)
-            ? year
-            : null;
-    }
-
-    private static string Normalize(string title)
-    {
-        var normalized = _spaces.Replace(title.Replace("½", "1/2", StringComparison.Ordinal).Trim(), " ");
-        return _titleSuffix.Replace(normalized, string.Empty).ToLowerInvariant();
-    }
+    private static bool IsCandidateFormat(string? format, RelatedAnimeMode mode)
+        => mode != RelatedAnimeMode.None
+            && format is not null
+            && (_seasonFormats.Contains(format)
+                || (mode == RelatedAnimeMode.LaterSeasonsAndSpecials && _specialFormats.Contains(format)));
 }

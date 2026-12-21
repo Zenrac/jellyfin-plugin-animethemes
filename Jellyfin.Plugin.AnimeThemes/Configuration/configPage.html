@@ -49,7 +49,7 @@
                         </label>
                         <div class="fieldDescription">When this is enabled, every run will check every anime if the
                             downloaded themes still conform to the configuration, and download / delete themes
-                            accordingly.
+                            accordingly. If related-anime data cannot be verified, existing themes are kept.
                         </div>
                     </div>
                     <div class="selectContainer">
@@ -57,10 +57,10 @@
                         <select is="emby-select" id="RelatedAnime" name="RelatedAnime"
                                 class="emby-select-withcolor emby-select">
                             <option value="None">Only the anime with the series' AniDB id</option>
-                            <option value="LaterSeasons">Also later TV seasons</option>
-                            <option value="LaterSeasonsAndSpecials">Also later seasons, movies, OVAs and specials</option>
+                            <option value="LaterSeasons">Also all TV seasons</option>
+                            <option value="LaterSeasonsAndSpecials">Also all seasons, movies, OVAs, ONAs and specials</option>
                         </select>
-                        <div class="fieldDescription">A series in Jellyfin usually carries the AniDB id of its first season. This adds the themes of the same show's later entries on AnimeThemes (same title, same year or later; spin-offs and crossovers stay out). Series only, not movies. Items that already have themes get them only with "Enforce conformity".</div>
+                        <div class="fieldDescription">Adds themes from AnimeThemes entries AniBridge maps to the same TVDB show, including earlier seasons not present in Jellyfin. Regular TV and TV_SHORT seasons are included; the second option also includes movies, OVAs, ONAs and specials. Other TVDB shows stay out. Series only, not movies. Items that already have themes get them only with "Enforce conformity".</div>
                     </div>
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label class="emby-checkbox-label">
