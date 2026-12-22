@@ -120,12 +120,13 @@ public sealed class RelatedAnimeSelectorTests
     }
 
     [Fact]
-    public void SpecialsAreNotIncludedWithoutTheSpecialsMode()
+    public void SpecialsAreNotIncludedWithoutTheSpecialsModeButRegularOnaIsIncluded()
     {
         var mappings = new Dictionary<int, AniBridgeAnimePlacement>
         {
             [100] = Placement("12345", [1], [1]),
             [101] = Placement("12345", [0], []),
+            [102] = Placement("12345", [5], [5]),
         };
 
         var picked = Pick(
@@ -134,9 +135,11 @@ public sealed class RelatedAnimeSelectorTests
             [100],
             ["12345"],
             mappings,
-            Member(2, "Movie", "MOVIE", 101));
+            Member(2, "Movie", "MOVIE", 101),
+            Member(3, "ONA special", "ONA", 101),
+            Member(4, "ONA regular season", "ONA", 102));
 
-        Assert.Empty(picked);
+        Assert.Equal(["ONA regular season"], picked);
     }
 
     [Fact]

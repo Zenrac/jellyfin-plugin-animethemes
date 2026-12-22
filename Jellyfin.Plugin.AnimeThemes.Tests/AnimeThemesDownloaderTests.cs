@@ -319,6 +319,33 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
         Assert.Equal(canClean, resolved.CanCleanObsoleteThemes);
     }
 
+    [Theory]
+    [InlineData(2, "AobutaSantaClaus-ED1", "AobutaSantaClaus-S2-ED1__40.webm")]
+    [InlineData(2, "AobutaSantaClaus-S2-ED1", "AobutaSantaClaus-S2-ED1__40.webm")]
+    [InlineData(1, "AobutaSantaClaus-ED1", "AobutaSantaClaus-ED1__40.webm")]
+    public async Task RelatedRegularSeasonIsAddedToThemeFilenameWhenMissing(int seasonNumber, string videoName, string expectedName)
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK);
+        using var _d = downloader;
+        await WriteAniBridgeMappings($$"""
+            {
+              "$meta": { "schema_version": "3.0.3" },
+              "anidb:20:R": { "tvdb_show:305089:s{{seasonNumber}}": { "1-12": "1-12" } }
+            }
+            """);
+
+        var theme = Theme(1, ThemeType.ED, Entry(11, 1, videoName, "AobutaSantaClaus-ED1"));
+        var entry = Assert.Single(theme.Entries);
+        var video = Assert.Single(entry.Videos);
+        var flattenedTheme = new FlattenedTheme(20, theme, entry, video, video.Audio);
+        var extractLinks = typeof(AnimeThemesDownloader).GetMethod("ExtractLinks", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var links = (IEnumerable<(string Url, string Filepath)>)extractLinks.Invoke(
+            downloader,
+            [MediaType.Video, new[] { flattenedTheme }, new MediaTypeConfiguration { Volume = 0.4 }])!;
+
+        Assert.Equal(Path.Combine("backdrops", expectedName), Assert.Single(links).Filepath);
+    }
+
     [Fact]
     public async Task BlockedCleanupStillRemovesOnlyVolumeVariantsAfterTheTargetFileExists()
     {

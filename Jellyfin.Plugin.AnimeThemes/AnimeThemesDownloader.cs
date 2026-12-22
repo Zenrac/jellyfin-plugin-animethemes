@@ -44,6 +44,8 @@ public class AnimeThemesDownloader : IDisposable
 
     // Matches the naming scheme of files written by this plugin: "<name>__<volume>.<ext>".
     private static readonly Regex _managedFileRegex = new(@"^(?<theme>.+)__\d+(?<extension>\.(?:mp3|webm))$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    private static readonly Regex _themeNumberRegex = new(@"\b(?:OPENING|OP|ENDING|ED)\s*\d+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    private static readonly Regex _seasonNumberRegex = new(@"(?:Season[\s._-]*|S)\d+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     private readonly HttpClient _client;
     private readonly AnimeThemesApi _api;
@@ -578,6 +580,7 @@ public class AnimeThemesDownloader : IDisposable
         bool isAudio = type == MediaType.Audio;
 
         var volume = ClampVolume(settings.Volume);
+        var placements = _aniBridgeMappings.GetPlacements();
 
         // Versions of a theme often share one audio track: download each file once.
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -598,6 +601,13 @@ public class AnimeThemesDownloader : IDisposable
                 continue;
             }
 
+            var seasonNumber = theme.AniDbId is { } aniDbId
+                && placements.TryGetValue(aniDbId, out var placement)
+                && placement.RegularSeasonNumbers.Count == 1
+                ? placement.RegularSeasonNumbers.Single()
+                : (int?)null;
+            name = AddSeasonNumberIfMissing(name, seasonNumber);
+
             var path = isAudio
                 ? Path.Combine(ThemeMusicDirectory, string.Create(CultureInfo.InvariantCulture, $"{name}__{volume * 100:0}.mp3"))
                 : Path.Combine(ThemeVideoDirectory, string.Create(CultureInfo.InvariantCulture, $"{name}__{volume * 100:0}.webm"));
@@ -607,6 +617,23 @@ public class AnimeThemesDownloader : IDisposable
                 yield return (link, path);
             }
         }
+    }
+
+    private static string AddSeasonNumberIfMissing(string filename, int? seasonNumber)
+    {
+        if (seasonNumber is not > 1 || _seasonNumberRegex.IsMatch(filename))
+        {
+            return filename;
+        }
+
+        var themeMatch = _themeNumberRegex.Match(filename);
+        if (!themeMatch.Success)
+        {
+            return filename;
+        }
+
+        var seasonMarker = string.Create(CultureInfo.InvariantCulture, $"S{seasonNumber}-");
+        return filename.Insert(themeMatch.Index, seasonMarker);
     }
 
     private bool RemoveFile(BaseItem series, string filename)
@@ -944,7 +971,7 @@ public class AnimeThemesDownloader : IDisposable
     /// <returns>A filtered and sorted and flattened enumerable of themes.</returns>
     private IEnumerable<FlattenedTheme> GetBestThemes(Anime anime, MediaTypeConfiguration settings, bool allowTransitions)
     {
-        return (anime.Themes ?? []).SelectMany(theme => theme.Entries.SelectMany(entry => entry.Videos.Select(video => Wrap(theme, entry, video))))
+        return (anime.Themes ?? []).SelectMany(theme => theme.Entries.SelectMany(entry => entry.Videos.Select(video => Wrap(anime.AniDbId, theme, entry, video))))
             .OrderBy(Rate)
             .Where(it => !settings.IgnoreOverlapping
                 || it.Video.Overlap == OverlapType.None
@@ -954,9 +981,9 @@ public class AnimeThemesDownloader : IDisposable
             .Where(it => !settings.IgnoreOPs || it.Theme.Type != ThemeType.OP);
     }
 
-    private FlattenedTheme Wrap(AnimeTheme theme, AnimeThemeEntry entry, Video video)
+    private FlattenedTheme Wrap(int? aniDbId, AnimeTheme theme, AnimeThemeEntry entry, Video video)
     {
-        return new FlattenedTheme(theme, entry, video, video.Audio);
+        return new FlattenedTheme(aniDbId, theme, entry, video, video.Audio);
     }
 
     private double Rate(FlattenedTheme theme)

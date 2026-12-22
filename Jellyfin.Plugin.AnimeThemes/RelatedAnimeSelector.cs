@@ -64,7 +64,7 @@ internal static class RelatedAnimeSelector
 
     private static bool IsIncludedCandidate(SeriesMember member, AniBridgeAnimePlacement placement, RelatedAnimeMode mode)
         => member.Format is { } format
-            && ((_seasonFormats.Contains(format) && placement.RegularSeasonNumbers.Any(season => season >= 1))
+            && (((_seasonFormats.Contains(format) || format == "ONA") && placement.RegularSeasonNumbers.Any(season => season >= 1))
                 || (mode == RelatedAnimeMode.LaterSeasonsAndSpecials && _specialFormats.Contains(format)));
 
     private static bool IsCandidateFormat(string? format, RelatedAnimeMode mode)

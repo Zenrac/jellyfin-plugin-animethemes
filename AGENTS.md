@@ -49,9 +49,9 @@ Fork of EusthEnoptEron's AnimeThemes plugin for Jellyfin, installed on the owner
 - Related anime (8.2.0, option `RelatedAnime`): the main query also reads `format` and `series { nodes { slug } }`;
   `FindSeriesMembers` reads up to 20 series per request with aliases (`s0: series(slug: $s0)`, slugs as variables),
   then candidate siblings' themes come from `filterAnimeByExternalSite` by their AniDB ids. `RelatedAnimeSelector`
-  accepts only AniBridge AniDB placements in the same TVDB show as the Jellyfin series. It includes all regular TV and
-  TV_SHORT seasons, including earlier seasons not present in Jellyfin; with specials enabled, it also includes any
-  mapped movie/OVA/ONA/special in that show. A season's MAL id is used only when its parent series has no TVDB id;
+  accepts only AniBridge AniDB placements in the same TVDB show as the Jellyfin series. It includes all regular TV,
+  TV_SHORT and ONA seasons, including earlier seasons not present in Jellyfin; with specials enabled, it also includes
+  any mapped movie/OVA/ONA/special in that show. A season's MAL id is used only when its parent series has no TVDB id;
   season-level TVDB ids are not treated as show ids. The `anibridge-mappings.json` file comes from the AniDB plugin
   cache at `CachePath/anidb/anibridge-mappings.json`; a missing cache or main TVDB-show match fails closed, as does a
   relevant candidate missing its mapping (except candidates already in the library). `series.anime` is not paginated
