@@ -1,5 +1,12 @@
 # Changelog
 
+## 8.4.1 - Related anime matching and theme filenames
+
+- Related anime are matched through AniBridge placements in the same TVDB show, rather than by title alone.
+- Title matching handles `(TV)` and release-year suffixes, including alternate `1/2` spellings.
+- Mapped ONA seasons are included, and downloaded theme filenames get a missing season marker.
+- Downloaded theme filenames retain the video's overlap (`TRANS` or `OVER`) and spoiler labels.
+
 ## 8.4.0 - Transitions as a fallback
 
 - New option per media type, "If nothing is left, use themes that fade into the episode" (off by default). With
