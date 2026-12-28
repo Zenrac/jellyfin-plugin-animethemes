@@ -38,8 +38,8 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
     private static AnimeTheme Theme(int id, ThemeType type, params AnimeThemeEntry[] entries)
         => new(id, type, id, null, $"{type}{id}", new Collection<AnimeThemeEntry>(entries));
 
-    private static AnimeThemeEntry Entry(int id, int version, string videoName, string audioName, VideoSource source = VideoSource.BD, OverlapType overlap = OverlapType.None)
-        => new(id, version, null, false, false, new Collection<Video>([
+    private static AnimeThemeEntry Entry(int id, int version, string videoName, string audioName, VideoSource source = VideoSource.BD, OverlapType overlap = OverlapType.None, bool spoiler = false)
+        => new(id, version, null, false, spoiler, new Collection<Video>([
             new Video(id, videoName + ".webm", videoName, source, overlap, $"https://v.test/{videoName}.webm", true,
                 new Audio(id, audioName + ".ogg", audioName, "audio/ogg", $"https://a.test/{audioName}.ogg"))
         ]));
@@ -406,6 +406,39 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
     }
 
     [Fact]
+    public void ExtractedThemeFilenamesIncludeOverlapAndSpoilerMetadata()
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK);
+        using var _d = downloader;
+        var theme = Theme(
+            1,
+            ThemeType.OP,
+            Entry(11, 1, "Show-OP1", "Show-OP1", overlap: OverlapType.Transition, spoiler: true),
+            Entry(12, 2, "Show-OP1v2", "Show-OP1", overlap: OverlapType.Over));
+        var flattenedThemes = theme.Entries.Select(entry =>
+        {
+            var video = Assert.Single(entry.Videos);
+            return new FlattenedTheme(1, theme, entry, video, video.Audio);
+        }).ToArray();
+        var extractLinks = typeof(AnimeThemesDownloader).GetMethod("ExtractLinks", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        var audioLinks = (IEnumerable<(string Url, string Filepath)>)extractLinks.Invoke(
+            downloader,
+            [MediaType.Audio, flattenedThemes, new MediaTypeConfiguration { Volume = 0.4 }])!;
+        var videoLinks = (IEnumerable<(string Url, string Filepath)>)extractLinks.Invoke(
+            downloader,
+            [MediaType.Video, flattenedThemes, new MediaTypeConfiguration { Volume = 0.4 }])!;
+
+        Assert.Equal(Path.Combine("theme-music", "Show-OP1-TRANS-SPOILER__40.mp3"), Assert.Single(audioLinks).Filepath);
+        Assert.Equal(
+            [
+                Path.Combine("backdrops", "Show-OP1-TRANS-SPOILER__40.webm"),
+                Path.Combine("backdrops", "Show-OP1v2-OVER__40.webm"),
+            ],
+            videoLinks.Select(it => it.Filepath));
+    }
+
+    [Fact]
     public async Task AllVersionsDownloadsEveryVideoAndASharedAudioTrackOnce()
     {
         var (downloader, requests) = CreateDownloader(HttpStatusCode.OK);
@@ -497,7 +530,7 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
             Theme(2, ThemeType.ED, Entry(21, 1, "Show-ED1", "Show-ED1", overlap: OverlapType.Over)));
         await downloader.HandleAsync(series, [anime], config, CancellationToken.None);
 
-        Assert.Equal(fallback ? ["Show-OP1__40.mp3"] : [], Names(MusicFolder));
+        Assert.Equal(fallback ? ["Show-OP1-TRANS__40.mp3"] : [], Names(MusicFolder));
     }
 
     [Fact]

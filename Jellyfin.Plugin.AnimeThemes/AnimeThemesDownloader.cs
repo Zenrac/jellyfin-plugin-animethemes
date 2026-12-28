@@ -607,12 +607,26 @@ public class AnimeThemesDownloader : IDisposable
                 ? placement.RegularSeasonNumbers.Single()
                 : (int?)null;
             name = AddSeasonNumberIfMissing(name, seasonNumber);
+            var deduplicationName = name;
+            name = string.Concat(
+                name,
+                theme.Video.Overlap switch
+                {
+                    OverlapType.None => string.Empty,
+                    OverlapType.Transition => "-TRANS",
+                    OverlapType.Over => "-OVER",
+                    _ => "-OVER",
+                },
+                theme.Entry.Spoiler ? "-SPOILER" : string.Empty);
 
             var path = isAudio
                 ? Path.Combine(ThemeMusicDirectory, string.Create(CultureInfo.InvariantCulture, $"{name}__{volume * 100:0}.mp3"))
                 : Path.Combine(ThemeVideoDirectory, string.Create(CultureInfo.InvariantCulture, $"{name}__{volume * 100:0}.webm"));
 
-            if (seen.Add(path))
+            var deduplicationPath = isAudio
+                ? Path.Combine(ThemeMusicDirectory, string.Create(CultureInfo.InvariantCulture, $"{deduplicationName}__{volume * 100:0}.mp3"))
+                : path;
+            if (seen.Add(deduplicationPath))
             {
                 yield return (link, path);
             }
