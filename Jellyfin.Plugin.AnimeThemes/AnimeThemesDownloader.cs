@@ -15,6 +15,7 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.AnimeThemes.Configuration;
 using Jellyfin.Plugin.AnimeThemes.Exceptions;
 using Jellyfin.Plugin.AnimeThemes.Models;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
@@ -42,7 +43,9 @@ public class AnimeThemesDownloader : IDisposable
     private const string ThemeVideoDirectory = "backdrops";
 
     // Matches the naming scheme of files written by this plugin: "<name>__<volume>.<ext>".
-    private static readonly Regex _managedFileRegex = new(@"__\d+\.(mp3|webm)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    private static readonly Regex _managedFileRegex = new(@"^(?<theme>.+)__\d+(?<extension>\.(?:mp3|webm))$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    private static readonly Regex _themeNumberRegex = new(@"\b(?:OPENING|OP|ENDING|ED)\s*\d+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    private static readonly Regex _seasonNumberRegex = new(@"(?:Season[\s._-]*|S)\d+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     private readonly HttpClient _client;
     private readonly AnimeThemesApi _api;
@@ -50,6 +53,7 @@ public class AnimeThemesDownloader : IDisposable
     private readonly IMediaEncoder _mediaEncoder;
     private readonly Func<Guid, BaseItem?> _loadItem;
     private readonly Func<BaseItem, CancellationToken, Task> _refreshThemes;
+    private readonly AniBridgeSeriesMappings _aniBridgeMappings;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AnimeThemesDownloader"/> class.
@@ -59,7 +63,14 @@ public class AnimeThemesDownloader : IDisposable
     /// <param name="logger">Logger.</param>
     /// <param name="libraryManager">Library manager, to reload an item before its themes are registered.</param>
     /// <param name="fileSystem">File system, for the directory service of the themes' refresh.</param>
-    public AnimeThemesDownloader(IMediaEncoder mediaEncoder, IHttpClientFactory clientFactory, ILogger<AnimeThemesDownloader> logger, ILibraryManager libraryManager, IFileSystem fileSystem)
+    /// <param name="applicationPaths">Application paths, for the AniDB plugin's AniBridge cache.</param>
+    public AnimeThemesDownloader(
+        IMediaEncoder mediaEncoder,
+        IHttpClientFactory clientFactory,
+        ILogger<AnimeThemesDownloader> logger,
+        ILibraryManager libraryManager,
+        IFileSystem fileSystem,
+        IApplicationPaths applicationPaths)
         : this(
             mediaEncoder,
             clientFactory,
@@ -72,7 +83,8 @@ public class AnimeThemesDownloader : IDisposable
                     MetadataRefreshMode = MetadataRefreshMode.None,
                     ImageRefreshMode = MetadataRefreshMode.None,
                 },
-                ct))
+                ct),
+            new AniBridgeSeriesMappings(applicationPaths, logger))
     {
     }
 
@@ -84,7 +96,14 @@ public class AnimeThemesDownloader : IDisposable
     /// <param name="logger">Logger.</param>
     /// <param name="loadItem">Loads the current state of an item from the library.</param>
     /// <param name="refreshThemes">Makes Jellyfin re-read an item's theme files and save the item.</param>
-    internal AnimeThemesDownloader(IMediaEncoder mediaEncoder, IHttpClientFactory clientFactory, ILogger<AnimeThemesDownloader> logger, Func<Guid, BaseItem?> loadItem, Func<BaseItem, CancellationToken, Task> refreshThemes)
+    /// <param name="aniBridgeMappings">AniBridge TVDB placements shared with the AniDB plugin.</param>
+    internal AnimeThemesDownloader(
+        IMediaEncoder mediaEncoder,
+        IHttpClientFactory clientFactory,
+        ILogger<AnimeThemesDownloader> logger,
+        Func<Guid, BaseItem?> loadItem,
+        Func<BaseItem, CancellationToken, Task> refreshThemes,
+        AniBridgeSeriesMappings aniBridgeMappings)
     {
         _mediaEncoder = mediaEncoder;
         _logger = logger;
@@ -92,7 +111,10 @@ public class AnimeThemesDownloader : IDisposable
         _api = new AnimeThemesApi(clientFactory, logger);
         _loadItem = loadItem;
         _refreshThemes = refreshThemes;
+        _aniBridgeMappings = aniBridgeMappings;
     }
+
+    internal bool HasAniBridgePlacements => _aniBridgeMappings.GetPlacements().Count > 0;
 
     /// <summary>
     /// Checks if this item should be processed.
@@ -166,14 +188,28 @@ public class AnimeThemesDownloader : IDisposable
     public int? GetAniDbId(BaseItem item) => TryGetAniDbId(item, out var id) ? id : null;
 
     /// <summary>
+    /// Gets the AniBridge TVDB seasons represented by a MyAnimeList ID.
+    /// </summary>
+    /// <param name="malId">The MyAnimeList ID.</param>
+    /// <returns>The mapped TVDB seasons.</returns>
+    internal IReadOnlySet<TvdbSeasonIdentity> GetTvdbSeasonsForMalId(int malId)
+        => _aniBridgeMappings.GetTvdbSeasonsForMalId(malId);
+
+    /// <summary>
     /// Resolves a list of BaseItems to a list of BaseItems with their corresponding anime object.
     /// </summary>
     /// <param name="items">Chunk of items.</param>
     /// <param name="configuration">Plugin configuration to do some pre-filtering.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="libraryAniDbIds">AniDB IDs of all the library's items, so related anime that are items of their own are not added twice.</param>
+    /// <param name="tvdbSeriesIdsBySeries">TVDB show IDs attached to each library series.</param>
     /// <returns>A filtered list of items to be processed with their corresponding anime.</returns>
-    public async IAsyncEnumerable<ItemWithAnime> ResolveItems(BaseItem[] items, PluginConfiguration configuration, [EnumeratorCancellation] CancellationToken cancellationToken, IReadOnlySet<int>? libraryAniDbIds = null)
+    internal async IAsyncEnumerable<ItemWithAnime> ResolveItems(
+        BaseItem[] items,
+        PluginConfiguration configuration,
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        IReadOnlySet<int>? libraryAniDbIds = null,
+        IReadOnlyDictionary<Guid, IReadOnlySet<string>>? tvdbSeriesIdsBySeries = null)
     {
         var itemsByAniDb = items.GroupBy(it =>
         {
@@ -188,8 +224,14 @@ public class AnimeThemesDownloader : IDisposable
         var animeByAniDb = await _api.FindByAniDbId(itemsByAniDb.Keys.Where(it => it != -1), cancellationToken).ConfigureAwait(false);
 
         var related = configuration.RelatedAnime == RelatedAnimeMode.None
-            ? []
-            : await FindRelatedAnime(animeByAniDb, itemsByAniDb, configuration.RelatedAnime, libraryAniDbIds ?? itemsByAniDb.Keys.ToHashSet(), cancellationToken).ConfigureAwait(false);
+            ? RelatedAnimeLookup.Empty
+            : await FindRelatedAnime(
+                animeByAniDb,
+                itemsByAniDb,
+                configuration.RelatedAnime,
+                libraryAniDbIds ?? itemsByAniDb.Keys.ToHashSet(),
+                tvdbSeriesIdsBySeries ?? new Dictionary<Guid, IReadOnlySet<string>>(),
+                cancellationToken).ConfigureAwait(false);
 
         foreach (var entry in animeByAniDb)
         {
@@ -200,30 +242,71 @@ public class AnimeThemesDownloader : IDisposable
                 continue;
             }
 
-            var extra = related.GetValueOrDefault(entry.Key) ?? [];
+            var extra = related.AnimeByAniDb.GetValueOrDefault(entry.Key) ?? [];
             foreach (var item in itemsByAniDb[entry.Key])
             {
-                // Later seasons belong to a series; a movie keeps only its own anime.
+                // Related anime belong to a series; a movie keeps only its own anime.
                 var anime = extra.Length > 0 && item.GetBaseItemKind() == BaseItemKind.Series ? [.. entry.Value, .. extra] : entry.Value;
-                yield return new ItemWithAnime(item, new ReadOnlyCollection<Anime>(anime));
+                var canCleanObsoleteThemes = configuration.RelatedAnime == RelatedAnimeMode.None
+                    || item.GetBaseItemKind() != BaseItemKind.Series
+                    || related.CanCleanMainAniDbIds.Contains(entry.Key);
+                yield return new ItemWithAnime(item, new ReadOnlyCollection<Anime>(anime), canCleanObsoleteThemes);
             }
         }
     }
 
-    private async Task<Dictionary<int, Anime[]>> FindRelatedAnime(
+    private async Task<RelatedAnimeLookup> FindRelatedAnime(
         Dictionary<int, Anime[]> animeByAniDb,
         Dictionary<int, List<BaseItem>> itemsByAniDb,
         RelatedAnimeMode mode,
         IReadOnlySet<int> libraryAniDbIds,
+        IReadOnlyDictionary<Guid, IReadOnlySet<string>> tvdbSeriesIdsBySeries,
         CancellationToken cancellationToken)
     {
         var mains = animeByAniDb
             .Where(e => e.Value.Length > 0 && itemsByAniDb[e.Key].Any(it => it.GetBaseItemKind() == BaseItemKind.Series))
             .ToList();
+
+        var placements = _aniBridgeMappings.GetPlacements();
+        if (placements.Count == 0)
+        {
+            _logger.LogWarning("No AniBridge TVDB placements are available; related anime will be skipped");
+            return RelatedAnimeLookup.Empty;
+        }
+
+        var tvdbSeriesIdsByAniDbId = new Dictionary<int, IReadOnlySet<string>>();
+        foreach (var (aniDbId, _) in mains)
+        {
+            if (!placements.TryGetValue(aniDbId, out var placement))
+            {
+                continue;
+            }
+
+            var tvdbSeriesIds = itemsByAniDb[aniDbId]
+                .Where(it => it.GetBaseItemKind() == BaseItemKind.Series)
+                .SelectMany(it => tvdbSeriesIdsBySeries.TryGetValue(it.Id, out var showIds)
+                    ? showIds
+                    : Enumerable.Empty<string>())
+                .ToHashSet(StringComparer.Ordinal);
+            if (tvdbSeriesIds.Contains(placement.SeriesKey))
+            {
+                tvdbSeriesIdsByAniDbId[aniDbId] = tvdbSeriesIds;
+            }
+        }
+
+        mains = mains.Where(e => tvdbSeriesIdsByAniDbId.ContainsKey(e.Key)).ToList();
+        if (mains.Count == 0)
+        {
+            _logger.LogInformation("Related anime skipped: no series has a Jellyfin TVDB show matching its AniBridge mapping");
+            return RelatedAnimeLookup.Empty;
+        }
+
+        var canCleanIds = mains.Select(e => e.Key).ToHashSet();
         var slugs = mains.SelectMany(e => e.Value).SelectMany(a => a.SeriesSlugs ?? []).Distinct(StringComparer.Ordinal).ToList();
         if (slugs.Count == 0)
         {
-            return [];
+            _logger.LogWarning("Related anime skipped: mapped series have no AnimeThemes series slugs");
+            return new RelatedAnimeLookup([], canCleanIds);
         }
 
         try
@@ -234,12 +317,38 @@ public class AnimeThemesDownloader : IDisposable
             foreach (var (aniDbId, anime) in mains)
             {
                 var ownIds = anime.Select(a => a.Id).ToHashSet();
-                picks[aniDbId] = anime
-                    .SelectMany(a => RelatedAnimeSelector.Select(
-                        a,
-                        (a.SeriesSlugs ?? []).SelectMany(slug => members.GetValueOrDefault(slug) ?? []).Where(m => !ownIds.Contains(m.Id)),
+                var candidatesByAnime = anime
+                    .Select(a => (Anime: a, Candidates: (a.SeriesSlugs ?? [])
+                        .SelectMany(slug => members.GetValueOrDefault(slug) ?? [])
+                        .Where(m => !ownIds.Contains(m.Id))
+                        .DistinctBy(m => m.Id)
+                        .ToArray()))
+                    .ToArray();
+                var unmapped = candidatesByAnime
+                    .SelectMany(entry => RelatedAnimeSelector.FindUnmappedCandidates(
+                        entry.Candidates,
                         mode,
-                        libraryAniDbIds))
+                        libraryAniDbIds,
+                        placements))
+                    .DistinctBy(m => m.Id)
+                    .ToArray();
+                if (unmapped.Length > 0)
+                {
+                    canCleanIds.Remove(aniDbId);
+                    _logger.LogWarning(
+                        "AniDB {AniDbId}: obsolete-theme cleanup will be skipped because candidates have no AniBridge mapping: {Candidates}",
+                        aniDbId,
+                        unmapped.Select(m => $"{m.Name} (AniDB={m.AniDbId})"));
+                }
+
+                picks[aniDbId] = candidatesByAnime
+                    .SelectMany(entry => RelatedAnimeSelector.Select(
+                        entry.Anime,
+                        entry.Candidates,
+                        mode,
+                        libraryAniDbIds,
+                        tvdbSeriesIdsByAniDbId[aniDbId],
+                        placements))
                     .DistinctBy(m => m.Id)
                     .ToArray();
             }
@@ -267,13 +376,13 @@ public class AnimeThemesDownloader : IDisposable
                 }
             }
 
-            return result;
+            return new RelatedAnimeLookup(result, canCleanIds);
         }
         catch (AnimeThemesApiException e)
         {
             // The items still get the themes of their own anime.
-            _logger.LogWarning("Related seasons skipped for {Count} items: {Reason}", mains.Count, e.Message);
-            return [];
+            _logger.LogWarning("Related anime skipped for {Count} items: {Reason}", mains.Count, e.Message);
+            return RelatedAnimeLookup.Empty;
         }
     }
 
@@ -284,19 +393,29 @@ public class AnimeThemesDownloader : IDisposable
     /// <param name="anime">The anime objects belonging to the item.</param>
     /// <param name="configuration">Configuration of the plugin.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="canCleanObsoleteThemes">Whether obsolete themes can be safely removed for this item.</param>
     /// <returns>Task that runts until item is done processing.</returns>
-    public async ValueTask HandleAsync(BaseItem item, IReadOnlyCollection<Anime> anime, PluginConfiguration configuration, CancellationToken cancellationToken)
+    public async ValueTask HandleAsync(
+        BaseItem item,
+        IReadOnlyCollection<Anime> anime,
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken,
+        bool canCleanObsoleteThemes = true)
     {
         _logger.LogInformation("[{Id}] Attempting to filter theme songs for: {Name} (AniDB={AniId})", item.Id, item.Name, anime.Select(it => it.AniDbId).FirstOrDefault());
+        if (configuration.ForceSync && !canCleanObsoleteThemes)
+        {
+            _logger.LogWarning("[{Id}] Skipping obsolete-theme cleanup because related anime could not be verified", item.Id);
+        }
 
         bool isMovie = item.GetBaseItemKind() == BaseItemKind.Movie;
         var collectionTypeConfig = isMovie ? configuration.MovieSettings : new CollectionTypeConfiguration { AudioSettings = configuration.AudioSettings, VideoSettings = configuration.VideoSettings };
 
         // Process videos
-        bool videoChanged = await ProcessMediaType(MediaType.Video, anime, item, configuration.ForceSync, collectionTypeConfig, cancellationToken).ConfigureAwait(false);
+        bool videoChanged = await ProcessMediaType(MediaType.Video, anime, item, configuration.ForceSync, canCleanObsoleteThemes, collectionTypeConfig, cancellationToken).ConfigureAwait(false);
 
         // Process audios
-        bool audioChanged = await ProcessMediaType(MediaType.Audio, anime, item, configuration.ForceSync, collectionTypeConfig, cancellationToken).ConfigureAwait(false);
+        bool audioChanged = await ProcessMediaType(MediaType.Audio, anime, item, configuration.ForceSync, canCleanObsoleteThemes, collectionTypeConfig, cancellationToken).ConfigureAwait(false);
 
         if (videoChanged || audioChanged)
         {
@@ -338,7 +457,14 @@ public class AnimeThemesDownloader : IDisposable
         }
     }
 
-    private async ValueTask<bool> ProcessMediaType(MediaType type, IReadOnlyCollection<Anime> anime, BaseItem item, bool forceSync, CollectionTypeConfiguration configuration, CancellationToken cancellationToken = default)
+    private async ValueTask<bool> ProcessMediaType(
+        MediaType type,
+        IReadOnlyCollection<Anime> anime,
+        BaseItem item,
+        bool forceSync,
+        bool canCleanObsoleteThemes,
+        CollectionTypeConfiguration configuration,
+        CancellationToken cancellationToken = default)
     {
         var settings = type == MediaType.Audio ? configuration.AudioSettings : configuration.VideoSettings;
         if (settings.FetchType == FetchType.None && !forceSync)
@@ -347,8 +473,8 @@ public class AnimeThemesDownloader : IDisposable
         }
 
         var available = anime.Sum(a => (a.Themes ?? []).Count);
-        // The item's own anime come first, the related ones (later seasons) after: with "Single theme" a later
-        // season only fills in when the item's own anime has no theme that passes the filters. OrderBy is stable,
+        // The item's own anime come first, the related ones after: with "Single theme" a
+        // related anime only fills in when the item's own anime has no theme that passes the filters. OrderBy is stable,
         // so equally rated themes keep AnimeThemes' order (OP1 before ED1).
         var ownAniDbId = GetAniDbId(item);
         List<FlattenedTheme> Rated(bool allowTransitions) => anime
@@ -405,11 +531,15 @@ public class AnimeThemesDownloader : IDisposable
             var result = await Download(type, url, item, relativePath, ClampVolume(settings.Volume), cancellationToken).ConfigureAwait(false);
             changesMade |= result == DownloadResult.Downloaded;
             downloadFailed |= result == DownloadResult.Failed;
+            if (forceSync && result is (DownloadResult.Exists or DownloadResult.Downloaded))
+            {
+                changesMade |= CleanVolumeVariants(item, relativePath);
+            }
         }
 
         // Clean up only after the downloads, and only when all of them succeeded: a failed download must never
         // leave an item without the themes it had (for example an old version whose replacement failed).
-        if (forceSync)
+        if (forceSync && canCleanObsoleteThemes)
         {
             if (downloadFailed)
             {
@@ -450,6 +580,7 @@ public class AnimeThemesDownloader : IDisposable
         bool isAudio = type == MediaType.Audio;
 
         var volume = ClampVolume(settings.Volume);
+        var placements = _aniBridgeMappings.GetPlacements();
 
         // Versions of a theme often share one audio track: download each file once.
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -470,15 +601,53 @@ public class AnimeThemesDownloader : IDisposable
                 continue;
             }
 
+            var seasonNumber = theme.AniDbId is { } aniDbId
+                && placements.TryGetValue(aniDbId, out var placement)
+                && placement.RegularSeasonNumbers.Count == 1
+                ? placement.RegularSeasonNumbers.Single()
+                : (int?)null;
+            name = AddSeasonNumberIfMissing(name, seasonNumber);
+            var deduplicationName = name;
+            name = string.Concat(
+                name,
+                theme.Video.Overlap switch
+                {
+                    OverlapType.None => string.Empty,
+                    OverlapType.Transition => "-TRANS",
+                    OverlapType.Over => "-OVER",
+                    _ => "-OVER",
+                },
+                theme.Entry.Spoiler ? "-SPOILER" : string.Empty);
+
             var path = isAudio
                 ? Path.Combine(ThemeMusicDirectory, string.Create(CultureInfo.InvariantCulture, $"{name}__{volume * 100:0}.mp3"))
                 : Path.Combine(ThemeVideoDirectory, string.Create(CultureInfo.InvariantCulture, $"{name}__{volume * 100:0}.webm"));
 
-            if (seen.Add(path))
+            var deduplicationPath = isAudio
+                ? Path.Combine(ThemeMusicDirectory, string.Create(CultureInfo.InvariantCulture, $"{deduplicationName}__{volume * 100:0}.mp3"))
+                : path;
+            if (seen.Add(deduplicationPath))
             {
                 yield return (link, path);
             }
         }
+    }
+
+    private static string AddSeasonNumberIfMissing(string filename, int? seasonNumber)
+    {
+        if (seasonNumber is not > 1 || _seasonNumberRegex.IsMatch(filename))
+        {
+            return filename;
+        }
+
+        var themeMatch = _themeNumberRegex.Match(filename);
+        if (!themeMatch.Success)
+        {
+            return filename;
+        }
+
+        var seasonMarker = string.Create(CultureInfo.InvariantCulture, $"S{seasonNumber}-");
+        return filename.Insert(themeMatch.Index, seasonMarker);
     }
 
     private bool RemoveFile(BaseItem series, string filename)
@@ -526,6 +695,55 @@ public class AnimeThemesDownloader : IDisposable
             {
                 _logger.LogInformation("[{Id}] Removing obsolete theme: {Theme}", series.Id, filepath);
                 removed |= TryDeleteFile(series, filepath);
+            }
+        }
+
+        return removed;
+    }
+
+    private bool CleanVolumeVariants(BaseItem item, string relativePath)
+    {
+        var targetPath = Path.Combine(item.ContainingFolderPath, relativePath);
+        var targetName = Path.GetFileName(targetPath);
+        var targetMatch = _managedFileRegex.Match(targetName);
+        if (!targetMatch.Success)
+        {
+            return false;
+        }
+
+        var directory = Path.GetDirectoryName(targetPath)!;
+        string[] files;
+        try
+        {
+            if (!Directory.Exists(directory))
+            {
+                return false;
+            }
+
+            files = Directory.GetFiles(directory);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning("[{Id}] Cannot list {Path}: {Message}", item.Id, directory, e.Message);
+            return false;
+        }
+
+        var removed = false;
+        foreach (var file in files)
+        {
+            var name = Path.GetFileName(file);
+            if (name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var match = _managedFileRegex.Match(name);
+            if (match.Success
+                && match.Groups["theme"].Value.Equals(targetMatch.Groups["theme"].Value, StringComparison.OrdinalIgnoreCase)
+                && match.Groups["extension"].Value.Equals(targetMatch.Groups["extension"].Value, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("[{Id}] Removing obsolete theme volume variant: {Theme}", item.Id, file);
+                removed |= TryDeleteFile(item, file);
             }
         }
 
@@ -767,7 +985,7 @@ public class AnimeThemesDownloader : IDisposable
     /// <returns>A filtered and sorted and flattened enumerable of themes.</returns>
     private IEnumerable<FlattenedTheme> GetBestThemes(Anime anime, MediaTypeConfiguration settings, bool allowTransitions)
     {
-        return (anime.Themes ?? []).SelectMany(theme => theme.Entries.SelectMany(entry => entry.Videos.Select(video => Wrap(theme, entry, video))))
+        return (anime.Themes ?? []).SelectMany(theme => theme.Entries.SelectMany(entry => entry.Videos.Select(video => Wrap(anime.AniDbId, theme, entry, video))))
             .OrderBy(Rate)
             .Where(it => !settings.IgnoreOverlapping
                 || it.Video.Overlap == OverlapType.None
@@ -777,9 +995,9 @@ public class AnimeThemesDownloader : IDisposable
             .Where(it => !settings.IgnoreOPs || it.Theme.Type != ThemeType.OP);
     }
 
-    private FlattenedTheme Wrap(AnimeTheme theme, AnimeThemeEntry entry, Video video)
+    private FlattenedTheme Wrap(int? aniDbId, AnimeTheme theme, AnimeThemeEntry entry, Video video)
     {
-        return new FlattenedTheme(theme, entry, video, video.Audio);
+        return new FlattenedTheme(aniDbId, theme, entry, video, video.Audio);
     }
 
     private double Rate(FlattenedTheme theme)
@@ -850,5 +1068,10 @@ public class AnimeThemesDownloader : IDisposable
     {
         Dispose(true);
         GC.SuppressFinalize(this);
+    }
+
+    private sealed record RelatedAnimeLookup(Dictionary<int, Anime[]> AnimeByAniDb, IReadOnlySet<int> CanCleanMainAniDbIds)
+    {
+        public static RelatedAnimeLookup Empty { get; } = new([], new HashSet<int>());
     }
 }

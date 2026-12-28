@@ -7,102 +7,218 @@ namespace Jellyfin.Plugin.AnimeThemes.Tests;
 
 public sealed class RelatedAnimeSelectorTests
 {
-    private static Anime Main(int id, string name, int year, int aniDbId)
-        => new(id, name, "s", year, new Collection<Resource>([new Resource(1, aniDbId, Sites.ANIDB)]), [], "TV");
+    private static Anime CreateMain(int id, string name, int aniDbId)
+        => new(
+            id,
+            name,
+            "series",
+            2020,
+            new Collection<Resource>([new Resource(1, aniDbId, Sites.ANIDB)]),
+            []);
 
-    private static SeriesMember Member(int id, string name, string format, int year, int? aniDbId = null)
-        => new(id, name, format, year, aniDbId ?? id + 1000);
+    private static SeriesMember Member(int id, string name, string format, int? aniDbId)
+        => new(id, name, format, 2020, aniDbId);
 
-    private static string[] Pick(Anime main, RelatedAnimeMode mode, int[] library, params SeriesMember[] members)
-        => RelatedAnimeSelector.Select(main, members, mode, library.ToHashSet()).Select(m => m.Name).ToArray();
+    private static IReadOnlyDictionary<int, AniBridgeAnimePlacement> Placements(params (int AniDbId, string SeriesKey, int[] Seasons)[] entries)
+        => entries.ToDictionary(
+            entry => entry.AniDbId,
+            entry => new AniBridgeAnimePlacement(entry.SeriesKey, entry.Seasons.ToHashSet(), entry.Seasons.ToHashSet()));
 
-    [Theory]
-    [InlineData("Shingeki no Kyojin", "shingeki no kyojin")]
-    [InlineData("Shingeki no Kyojin Season 3 Part 2", "shingeki no kyojin")]
-    [InlineData("Mushoku Tensei: Isekai Ittara Honki Dasu", "mushoku tensei")]
-    [InlineData("Kono Subarashii Sekai ni Shukufuku wo!", "kono subarashii sekai ni shukufuku wo")]
-    [InlineData("Boku no Hero Academia 2nd Season", "boku no hero academia")]
-    [InlineData("Overlord IV", "overlord")]
-    [InlineData("IS: Infinite Stratos", "is: infinite stratos")]
-    [InlineData("86", "86")]
-    [InlineData("Re:Zero kara Hajimeru Isekai Seikatsu", "re:zero kara hajimeru isekai seikatsu")]
-    public void BaseTitleDropsSeasonMarkersAndSubtitles(string title, string expected)
-    {
-        Assert.Equal(expected, RelatedAnimeSelector.BaseTitle(title));
-    }
+    private static AniBridgeAnimePlacement Placement(string seriesKey, int[] seasons, int[] regularSeasons)
+        => new(seriesKey, seasons.ToHashSet(), regularSeasons.ToHashSet());
+
+    private static string[] Pick(
+        Anime main,
+        RelatedAnimeMode mode,
+        int[] libraryAniDbIds,
+        string[] libraryTvdbSeriesIds,
+        IReadOnlyDictionary<int, AniBridgeAnimePlacement> placements,
+        params SeriesMember[] members)
+        => RelatedAnimeSelector.Select(
+                main,
+                members,
+                mode,
+                libraryAniDbIds.ToHashSet(),
+                libraryTvdbSeriesIds.ToHashSet(StringComparer.Ordinal),
+                placements)
+            .Select(member => member.Name)
+            .ToArray();
 
     [Fact]
-    public void LaterSeasonsKeepsTvSeasonsOfTheSameShowOnly()
+    public void Higurashi2006KeepsKaiButNotTheSeparateGouSotsuContinuity()
     {
-        var main = Main(1, "Shingeki no Kyojin", 2013, 9541);
+        var mappings = Placements(
+            (3574, "79682", [1]),
+            (4894, "79682", [2]),
+            (15350, "385002", [1]),
+            (16137, "385002", [2]));
 
         var picked = Pick(
-            main,
+            CreateMain(1, "Higurashi no Naku Koro ni", 3574),
             RelatedAnimeMode.LaterSeasons,
-            [9541],
-            Member(2, "Shingeki no Kyojin Season 2", "TV", 2017),
-            Member(3, "Shingeki no Kyojin: The Final Season", "TV", 2020),
-            Member(4, "Shingeki no Kyojin Movie 1: Guren no Yumiya", "MOVIE", 2014),
-            Member(5, "Shingeki! Kyojin Chuugakkou", "TV", 2015),
-            new SeriesMember(6, "Shingeki no Kyojin Season 2", "TV", 2017, null));
+            [3574],
+            ["79682"],
+            mappings,
+            Member(2, "Higurashi no Naku Koro ni Kai", "TV", 4894),
+            Member(3, "Higurashi no Naku Koro ni Gou", "TV", 15350),
+            Member(4, "Higurashi no Naku Koro ni Sotsu", "TV", 16137));
 
-        Assert.Equal(["Shingeki no Kyojin Season 2", "Shingeki no Kyojin: The Final Season"], picked);
+        Assert.Equal(["Higurashi no Naku Koro ni Kai"], picked);
     }
 
     [Fact]
-    public void SpecialsModeAddsMoviesAndOvasOfTheSameShow()
+    public void SelectsEarlierAndLaterRegularSeasonsWithoutRequiringThemInTheLibrary()
     {
-        var main = Main(1, "Shingeki no Kyojin", 2013, 9541);
+        var mappings = Placements(
+            (100, "12345", [3]),
+            (101, "12345", [1]),
+            (102, "12345", [2]),
+            (103, "12345", [0]),
+            (104, "54321", [4]));
 
         var picked = Pick(
-            main,
-            RelatedAnimeMode.LaterSeasonsAndSpecials,
-            [9541],
-            Member(2, "Shingeki no Kyojin Season 2", "TV", 2017),
-            Member(4, "Shingeki no Kyojin Movie 1: Guren no Yumiya", "MOVIE", 2014),
-            Member(7, "Shingeki no Kyojin OVA", "OVA", 2013));
-
-        Assert.Equal(["Shingeki no Kyojin Season 2", "Shingeki no Kyojin Movie 1: Guren no Yumiya", "Shingeki no Kyojin OVA"], picked);
-    }
-
-    [Fact]
-    public void SpinOffsCrossoversAndEarlierRemakesStayOut()
-    {
-        var index = Main(1, "Toaru Majutsu no Index", 2008, 5975);
-
-        var picked = Pick(
-            index,
-            RelatedAnimeMode.LaterSeasonsAndSpecials,
-            [5975, 6460],
-            Member(2, "Toaru Majutsu no Index II", "TV", 2010),
-            Member(3, "Toaru Kagaku no Railgun S", "TV", 2013),
-            Member(4, "Toaru Kagaku no Accelerator", "TV", 2019),
-            Member(5, "Isekai Quartet", "TV", 2019),
-            Member(6, "Toaru Majutsu no Index (Remake)", "TV", 2001));
-
-        Assert.Equal(["Toaru Majutsu no Index II"], picked);
-    }
-
-    [Fact]
-    public void RelatedAnimeThatAreLibraryItemsOfTheirOwnAreNotAddedTwice()
-    {
-        var main = Main(1, "Kono Subarashii Sekai ni Shukufuku wo!", 2016, 11261);
-
-        var picked = Pick(
-            main,
+            CreateMain(1, "Main show", 100),
             RelatedAnimeMode.LaterSeasons,
-            [11261, 2002],
-            Member(2, "Kono Subarashii Sekai ni Shukufuku wo! 2", "TV", 2017, aniDbId: 2002),
-            Member(3, "Kono Subarashii Sekai ni Shukufuku wo! 3", "TV", 2024));
+            [100],
+            ["12345"],
+            mappings,
+            Member(2, "Earlier season entry", "TV", 101),
+            Member(3, "Later season entry", "TV_SHORT", 102),
+            Member(4, "Season zero entry", "TV", 103),
+            Member(5, "Other TVDB show", "TV", 104),
+            Member(6, "Movie", "MOVIE", 105));
 
-        Assert.Equal(["Kono Subarashii Sekai ni Shukufuku wo! 3"], picked);
+        Assert.Equal(["Earlier season entry", "Later season entry"], picked);
+    }
+
+    [Fact]
+    public void SpecialsModeIncludesAllSpecialFormatsOfTheSameShowAndNoOtherShow()
+    {
+        var mappings = new Dictionary<int, AniBridgeAnimePlacement>
+        {
+            [100] = Placement("12345", [1], [1]),
+            [101] = Placement("12345", [0], []),
+            [102] = Placement("12345", [0], []),
+            [103] = Placement("12345", [0], []),
+            [104] = Placement("12345", [0], []),
+            [105] = Placement("54321", [0], []),
+        };
+
+        var picked = Pick(
+            CreateMain(1, "Main show", 100),
+            RelatedAnimeMode.LaterSeasonsAndSpecials,
+            [100],
+            ["12345"],
+            mappings,
+            Member(2, "Movie", "MOVIE", 101),
+            Member(3, "OVA", "OVA", 102),
+            Member(4, "ONA", "ONA", 103),
+            Member(5, "Special", "SPECIAL", 104),
+            Member(6, "Unrelated special", "SPECIAL", 105));
+
+        Assert.Equal(["Movie", "OVA", "ONA", "Special"], picked);
+    }
+
+    [Fact]
+    public void SpecialsAreNotIncludedWithoutTheSpecialsModeButRegularOnaIsIncluded()
+    {
+        var mappings = new Dictionary<int, AniBridgeAnimePlacement>
+        {
+            [100] = Placement("12345", [1], [1]),
+            [101] = Placement("12345", [0], []),
+            [102] = Placement("12345", [5], [5]),
+        };
+
+        var picked = Pick(
+            CreateMain(1, "Main show", 100),
+            RelatedAnimeMode.LaterSeasons,
+            [100],
+            ["12345"],
+            mappings,
+            Member(2, "Movie", "MOVIE", 101),
+            Member(3, "ONA special", "ONA", 101),
+            Member(4, "ONA regular season", "ONA", 102));
+
+        Assert.Equal(["ONA regular season"], picked);
+    }
+
+    [Fact]
+    public void RequiresOnlyTheSameLibraryTvdbShowIdForTheMainAnime()
+    {
+        var mappings = Placements(
+            (100, "12345", [1]),
+            (101, "12345", [2]));
+
+        var picked = Pick(
+            CreateMain(1, "Main show", 100),
+            RelatedAnimeMode.LaterSeasons,
+            [100],
+            ["54321"],
+            mappings,
+            Member(2, "Second season", "TV", 101));
+
+        Assert.Empty(picked);
+    }
+
+    [Fact]
+    public void LibraryItemsAndMembersWithoutAniDbIdsAreNotAdded()
+    {
+        var mappings = Placements(
+            (100, "12345", [1]),
+            (101, "12345", [2]));
+
+        var picked = Pick(
+            CreateMain(1, "Main show", 100),
+            RelatedAnimeMode.LaterSeasons,
+            [100, 101],
+            ["12345"],
+            mappings,
+            Member(2, "Already in library", "TV", 101),
+            Member(3, "No AniDB id", "TV", null));
+
+        Assert.Empty(picked);
+    }
+
+    [Fact]
+    public void UnmappedCandidatesAreLimitedByModeAndIgnoredWhenAlreadyInLibrary()
+    {
+        var members = new[]
+        {
+            Member(1, "Unmapped TV", "TV", 201),
+            Member(2, "Library TV", "TV_SHORT", 202),
+            Member(3, "Unmapped movie", "MOVIE", 203),
+            Member(4, "Unmapped OVA", "OVA", 204),
+            Member(5, "Unsupported", "MUSIC", 205),
+        };
+        var libraryIds = new HashSet<int> { 202 };
+        var placements = Placements();
+
+        var withoutSpecials = RelatedAnimeSelector.FindUnmappedCandidates(
+            members,
+            RelatedAnimeMode.LaterSeasons,
+            libraryIds,
+            placements);
+        var withSpecials = RelatedAnimeSelector.FindUnmappedCandidates(
+            members,
+            RelatedAnimeMode.LaterSeasonsAndSpecials,
+            libraryIds,
+            placements);
+
+        Assert.Equal(["Unmapped TV"], withoutSpecials.Select(member => member.Name));
+        Assert.Equal(["Unmapped TV", "Unmapped movie", "Unmapped OVA"], withSpecials.Select(member => member.Name));
     }
 
     [Fact]
     public void NoneSelectsNothing()
     {
-        var main = Main(1, "Overlord", 2015, 10816);
+        var picked = Pick(
+            CreateMain(1, "Main show", 100),
+            RelatedAnimeMode.None,
+            [100],
+            ["12345"],
+            Placements(),
+            Member(2, "Second season", "TV", 101));
 
-        Assert.Empty(Pick(main, RelatedAnimeMode.None, [10816], Member(2, "Overlord II", "TV", 2018)));
+        Assert.Empty(picked);
     }
 }

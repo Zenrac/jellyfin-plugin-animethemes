@@ -46,10 +46,16 @@ Fork of EusthEnoptEron's AnimeThemes plugin for Jellyfin, installed on the owner
   (`themes`, `entries`, `videos { nodes }`, `resourcesV2`); enums are upper case (`OP`/`ED`/`IN`, overlap
   `NONE`/`TRANS`/`OVER`). `https://graphql.animethemes.moe/` is the older PHP GraphQL server with another schema
   (`findAnimeByExternalSite`, `animethemes`, `animethemeentries`): not the one documented.
-- Later seasons (8.2.0, option `RelatedAnime`): the main query also reads `format` and `series { nodes { slug } }`;
+- Related anime (8.2.0, option `RelatedAnime`): the main query also reads `format` and `series { nodes { slug } }`;
   `FindSeriesMembers` reads up to 20 series per request with aliases (`s0: series(slug: $s0)`, slugs as variables),
-  then the chosen siblings' themes come from `filterAnimeByExternalSite` by their AniDB ids. `RelatedAnimeSelector`
-  decides (prefix of the base title, year, format, not a library item); `series.anime` is not paginated (Gundam: 49).
+  then candidate siblings' themes come from `filterAnimeByExternalSite` by their AniDB ids. `RelatedAnimeSelector`
+  accepts only AniBridge AniDB placements in the same TVDB show as the Jellyfin series. It includes all regular TV,
+  TV_SHORT and ONA seasons, including earlier seasons not present in Jellyfin; with specials enabled, it also includes
+  any mapped movie/OVA/ONA/special in that show. A season's MAL id is used only when its parent series has no TVDB id;
+  season-level TVDB ids are not treated as show ids. The `anibridge-mappings.json` file comes from the AniDB plugin
+  cache at `CachePath/anidb/anibridge-mappings.json`; a missing cache or main TVDB-show match fails closed, as does a
+  relevant candidate missing its mapping (except candidates already in the library). `series.anime` is not paginated
+  (Gundam: 49).
 - Themes per season (8.3.0, option `SeasonThemes`): seasons carry AniList and MAL ids, not AniDB (owner's library,
   2026-12-05: 391/398 AniList); `FindByExternalId(Sites.ANILIST, ...)`, `SeasonThemePlanner` skips season 1 (the
   series' own anime). Jellyfin 12.4 plays a season's own `theme-music`/`backdrops` on the season and its episodes

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Net;
 using System.Reflection;
+using System.Text.Json;
 using Jellyfin.Plugin.AnimeThemes.Configuration;
 using Jellyfin.Plugin.AnimeThemes.Models;
 using MediaBrowser.Controller.Entities.TV;
@@ -37,21 +38,24 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
     private static AnimeTheme Theme(int id, ThemeType type, params AnimeThemeEntry[] entries)
         => new(id, type, id, null, $"{type}{id}", new Collection<AnimeThemeEntry>(entries));
 
-    private static AnimeThemeEntry Entry(int id, int version, string videoName, string audioName, VideoSource source = VideoSource.BD, OverlapType overlap = OverlapType.None)
-        => new(id, version, null, false, false, new Collection<Video>([
+    private static AnimeThemeEntry Entry(int id, int version, string videoName, string audioName, VideoSource source = VideoSource.BD, OverlapType overlap = OverlapType.None, bool spoiler = false)
+        => new(id, version, null, false, spoiler, new Collection<Video>([
             new Video(id, videoName + ".webm", videoName, source, overlap, $"https://v.test/{videoName}.webm", true,
                 new Audio(id, audioName + ".ogg", audioName, "audio/ogg", $"https://a.test/{audioName}.ogg"))
         ]));
 
-    private (AnimeThemesDownloader Downloader, List<string> Requests) CreateDownloader(HttpStatusCode mediaStatus)
+    private (AnimeThemesDownloader Downloader, List<string> Requests) CreateDownloader(HttpStatusCode mediaStatus, params string[] apiResponseBodies)
     {
         // A stand-in for ffmpeg: "-hide_banner -nostdin -y -i <input> ... <output>" copies input to output.
         var ffmpeg = Path.Combine(_root, "fake-ffmpeg.sh");
         File.WriteAllText(ffmpeg, "#!/bin/sh\nfor last; do :; done\ncp \"$5\" \"$last\"\n");
-        File.SetUnixFileMode(ffmpeg, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ffmpeg, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
 
         var requests = new List<string>();
-        var factory = new MediaFactory(requests, mediaStatus);
+        var factory = new MediaFactory(requests, mediaStatus, apiResponseBodies);
         var encoder = DispatchProxy.Create<IMediaEncoder, EncoderProxy>();
         ((EncoderProxy)(object)encoder).EncoderPath = ffmpeg;
         var downloader = new AnimeThemesDownloader(
@@ -63,7 +67,8 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
             {
                 _refreshed.Add(item);
                 return Task.CompletedTask;
-            });
+            },
+            new AniBridgeSeriesMappings(Path.Combine(_root, "anidb", "anibridge-mappings.json"), NullLogger<AnimeThemesDownloader>.Instance));
         return (downloader, requests);
     }
 
@@ -96,6 +101,68 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
     private static string[] Names(string folder) => Directory.Exists(folder)
         ? Directory.GetFiles(folder).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray()!
         : [];
+
+    private async Task WriteAniBridgeMappings(string contents)
+    {
+        var mappingPath = Path.Combine(_root, "anidb", "anibridge-mappings.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(mappingPath)!);
+        await File.WriteAllTextAsync(mappingPath, contents);
+    }
+
+    private static async Task<ItemWithAnime> ResolveSingle(
+        AnimeThemesDownloader downloader,
+        Series series,
+        RelatedAnimeMode mode,
+        IReadOnlySet<int> libraryAniDbIds,
+        IReadOnlyDictionary<Guid, IReadOnlySet<string>> tvdbSeriesIdsBySeries)
+    {
+        var resolved = new List<ItemWithAnime>();
+        await foreach (var item in downloader.ResolveItems(
+            [series],
+            new PluginConfiguration { RelatedAnime = mode },
+            CancellationToken.None,
+            libraryAniDbIds,
+            tvdbSeriesIdsBySeries))
+        {
+            resolved.Add(item);
+        }
+
+        return Assert.Single(resolved);
+    }
+
+    private static string AnimeLookupResponse(params (int Id, int AniDbId, string Name, string Format, string SeriesSlug)[] entries)
+    {
+        var anime = entries.Select(entry => new
+        {
+            id = entry.Id,
+            slug = $"anime-{entry.AniDbId}",
+            year = 2020,
+            format = entry.Format,
+            title = new { romaji = entry.Name },
+            resourcesV2 = new[] { new { id = entry.Id, site = "ANIDB", externalId = entry.AniDbId } },
+            series = new { nodes = new[] { new { slug = entry.SeriesSlug } } },
+            themes = Array.Empty<object>(),
+        });
+        return JsonSerializer.Serialize(new { data = new { filterAnimeByExternalSite = anime } });
+    }
+
+    private static string SeriesMembersResponse(params (int Id, int AniDbId, string Name, string Format)[] entries)
+    {
+        var nodes = entries.Select(entry => new
+        {
+            id = entry.Id,
+            slug = $"anime-{entry.AniDbId}",
+            year = 2020,
+            format = entry.Format,
+            title = new { romaji = entry.Name },
+            resourcesV2 = new[] { new { id = entry.Id, site = "ANIDB", externalId = entry.AniDbId } },
+        });
+        var data = new Dictionary<string, object>
+        {
+            ["s0"] = new { slug = "franchise", anime = new { nodes } },
+        };
+        return JsonSerializer.Serialize(new { data });
+    }
 
     [Fact]
     public async Task FailedDownloadKeepsTheExistingThemes()
@@ -130,6 +197,199 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
     }
 
     [Fact]
+    public async Task MissingAniBridgeMappingsKeepExistingThemesDuringForceSync()
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK);
+        using var _d = downloader;
+        Assert.False(downloader.HasAniBridgePlacements);
+
+        var series = CreateSeries();
+        Directory.CreateDirectory(MusicFolder);
+        Directory.CreateDirectory(VideoFolder);
+        await File.WriteAllTextAsync(Path.Combine(MusicFolder, "Related-OP1__40.mp3"), "old");
+        await File.WriteAllTextAsync(Path.Combine(VideoFolder, "Related-OP1__40.webm"), "old");
+
+        var anime = OneAnime(Theme(1, ThemeType.OP, Entry(11, 1, "Show-OP1", "Show-OP1")));
+        await downloader.HandleAsync(
+            series,
+            [anime],
+            Config(forceSync: true, FetchType.None, FetchType.None),
+            CancellationToken.None,
+            canCleanObsoleteThemes: downloader.HasAniBridgePlacements);
+
+        Assert.Equal(["Related-OP1__40.mp3"], Names(MusicFolder));
+        Assert.Equal(["Related-OP1__40.webm"], Names(VideoFolder));
+    }
+
+    [Fact]
+    public async Task MainShowMatchDoesNotRequireTheMainSeasonToBePresentInTheLibrary()
+    {
+        var mainResponse = AnimeLookupResponse((1, 11370, "Re:Zero", "TV", "franchise"));
+        var membersResponse = SeriesMembersResponse(
+            (2, 14792, "Re:Zero season 2", "TV"),
+            (3, 15593, "Re:Zero season 2 part 2", "TV"),
+            (4, 17947, "Re:Zero season 3", "TV"),
+            (5, 19242, "Re:Zero season 4", "TV"));
+        var relatedResponse = AnimeLookupResponse(
+            (2, 14792, "Re:Zero season 2", "TV", "rezero"),
+            (3, 15593, "Re:Zero season 2 part 2", "TV", "rezero"),
+            (4, 17947, "Re:Zero season 3", "TV", "rezero"),
+            (5, 19242, "Re:Zero season 4", "TV", "rezero"));
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK, mainResponse, membersResponse, relatedResponse);
+        using var _d = downloader;
+        var series = CreateSeries(11370);
+        await WriteAniBridgeMappings("""
+            {
+              "$meta": { "schema_version": "3.0.3" },
+              "anidb:11370:R": { "tvdb_show:305089:s1": { "1-25": "1-25" } },
+              "anidb:14792:R": { "tvdb_show:305089:s2": { "1-13": "1-13" } },
+              "anidb:15593:R": { "tvdb_show:305089:s2": { "14-25": "1-12" } },
+              "anidb:17947:R": { "tvdb_show:305089:s3": { "1-16": "1-16" } },
+              "anidb:19242:R": { "tvdb_show:305089:s4": { "1-19": "1-19" } }
+            }
+            """);
+
+        var resolved = await ResolveSingle(
+            downloader,
+            series,
+            RelatedAnimeMode.LaterSeasons,
+            new HashSet<int> { 11370 },
+            new Dictionary<Guid, IReadOnlySet<string>> { [series.Id] = new HashSet<string> { "305089" } });
+
+        Assert.True(resolved.CanCleanObsoleteThemes);
+        Assert.Equal([11370, 14792, 15593, 17947, 19242], resolved.Anime.Select(anime => anime.AniDbId!.Value));
+    }
+
+    [Fact]
+    public async Task VerifiedMainWithoutRelatedSeriesSlugsAllowsObsoleteThemeCleanup()
+    {
+        const string apiResponse = """{"data":{"filterAnimeByExternalSite":[{"id":1,"slug":"show","year":2020,"format":"TV","title":{"romaji":"Show"},"resourcesV2":[{"id":1,"site":"ANIDB","externalId":10}],"series":{"nodes":[]},"themes":[]}]}}""";
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK, apiResponse);
+        using var _d = downloader;
+        var series = CreateSeries(10);
+        await WriteAniBridgeMappings("""
+            {
+              "$meta": { "schema_version": "3.0.3" },
+              "anidb:10:R": { "tvdb_show:12345:s1": { "1-12": "1-12" } }
+            }
+            """);
+
+        var resolved = await ResolveSingle(
+            downloader,
+            series,
+            RelatedAnimeMode.LaterSeasons,
+            new HashSet<int> { 10 },
+            new Dictionary<Guid, IReadOnlySet<string>> { [series.Id] = new HashSet<string> { "12345" } });
+
+        Assert.True(resolved.CanCleanObsoleteThemes);
+    }
+
+    [Theory]
+    [InlineData("TV", RelatedAnimeMode.LaterSeasons, false, false)]
+    [InlineData("MOVIE", RelatedAnimeMode.LaterSeasons, false, true)]
+    [InlineData("MOVIE", RelatedAnimeMode.LaterSeasonsAndSpecials, false, false)]
+    [InlineData("TV", RelatedAnimeMode.LaterSeasons, true, true)]
+    public async Task UnmappedRelatedCandidatesOnlyBlockCleanupWhenRelevantAndNotInTheLibrary(
+        string format,
+        RelatedAnimeMode mode,
+        bool alreadyInLibrary,
+        bool canClean)
+    {
+        var (downloader, _) = CreateDownloader(
+            HttpStatusCode.OK,
+            AnimeLookupResponse((1, 10, "Show", "TV", "franchise")),
+            SeriesMembersResponse((2, 20, "Unmapped candidate", format)));
+        using var _d = downloader;
+        var series = CreateSeries(10);
+        await WriteAniBridgeMappings("""
+            {
+              "$meta": { "schema_version": "3.0.3" },
+              "anidb:10:R": { "tvdb_show:12345:s1": { "1-12": "1-12" } }
+            }
+            """);
+
+        var libraryIds = alreadyInLibrary ? new HashSet<int> { 10, 20 } : new HashSet<int> { 10 };
+        var resolved = await ResolveSingle(
+            downloader,
+            series,
+            mode,
+            libraryIds,
+            new Dictionary<Guid, IReadOnlySet<string>> { [series.Id] = new HashSet<string> { "12345" } });
+
+        Assert.Equal(canClean, resolved.CanCleanObsoleteThemes);
+    }
+
+    [Theory]
+    [InlineData(2, "AobutaSantaClaus-ED1", "AobutaSantaClaus-S2-ED1__40.webm")]
+    [InlineData(2, "AobutaSantaClaus-S2-ED1", "AobutaSantaClaus-S2-ED1__40.webm")]
+    [InlineData(1, "AobutaSantaClaus-ED1", "AobutaSantaClaus-ED1__40.webm")]
+    public async Task RelatedRegularSeasonIsAddedToThemeFilenameWhenMissing(int seasonNumber, string videoName, string expectedName)
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK);
+        using var _d = downloader;
+        await WriteAniBridgeMappings($$"""
+            {
+              "$meta": { "schema_version": "3.0.3" },
+              "anidb:20:R": { "tvdb_show:305089:s{{seasonNumber}}": { "1-12": "1-12" } }
+            }
+            """);
+
+        var theme = Theme(1, ThemeType.ED, Entry(11, 1, videoName, "AobutaSantaClaus-ED1"));
+        var entry = Assert.Single(theme.Entries);
+        var video = Assert.Single(entry.Videos);
+        var flattenedTheme = new FlattenedTheme(20, theme, entry, video, video.Audio);
+        var extractLinks = typeof(AnimeThemesDownloader).GetMethod("ExtractLinks", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var links = (IEnumerable<(string Url, string Filepath)>)extractLinks.Invoke(
+            downloader,
+            [MediaType.Video, new[] { flattenedTheme }, new MediaTypeConfiguration { Volume = 0.4 }])!;
+
+        Assert.Equal(Path.Combine("backdrops", expectedName), Assert.Single(links).Filepath);
+    }
+
+    [Fact]
+    public async Task BlockedCleanupStillRemovesOnlyVolumeVariantsAfterTheTargetFileExists()
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK);
+        using var _d = downloader;
+        var series = CreateSeries();
+        Directory.CreateDirectory(VideoFolder);
+        await File.WriteAllTextAsync(Path.Combine(VideoFolder, "Show-OP1__40.webm"), "current");
+        await File.WriteAllTextAsync(Path.Combine(VideoFolder, "Show-OP1__100.webm"), "old volume");
+        await File.WriteAllTextAsync(Path.Combine(VideoFolder, "Show-ED1__100.webm"), "other plugin theme");
+        await File.WriteAllTextAsync(Path.Combine(VideoFolder, "manual.webm"), "user file");
+
+        var anime = OneAnime(Theme(1, ThemeType.OP, Entry(11, 1, "Show-OP1", "Show-OP1")));
+        await downloader.HandleAsync(
+            series,
+            [anime],
+            Config(forceSync: true, FetchType.None, FetchType.All),
+            CancellationToken.None,
+            canCleanObsoleteThemes: false);
+
+        Assert.Equal(["Show-ED1__100.webm", "Show-OP1__40.webm", "manual.webm"], Names(VideoFolder));
+    }
+
+    [Fact]
+    public async Task BlockedCleanupKeepsVolumeVariantsWhenTheTargetDownloadFails()
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.NotFound);
+        using var _d = downloader;
+        var series = CreateSeries();
+        Directory.CreateDirectory(VideoFolder);
+        await File.WriteAllTextAsync(Path.Combine(VideoFolder, "Show-OP1__100.webm"), "old volume");
+
+        var anime = OneAnime(Theme(1, ThemeType.OP, Entry(11, 1, "Show-OP1", "Show-OP1")));
+        await downloader.HandleAsync(
+            series,
+            [anime],
+            Config(forceSync: true, FetchType.None, FetchType.All),
+            CancellationToken.None,
+            canCleanObsoleteThemes: false);
+
+        Assert.Equal(["Show-OP1__100.webm"], Names(VideoFolder));
+    }
+
+    [Fact]
     public async Task WithoutAllVersionsOnlyTheFirstVersionOfEachThemeIsDownloaded()
     {
         var (downloader, requests) = CreateDownloader(HttpStatusCode.OK);
@@ -143,6 +403,39 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
 
         Assert.Equal(["Show-ED1__40.webm", "Show-OP1__40.webm"], Names(VideoFolder));
         Assert.Equal(["Show-ED1__40.mp3", "Show-OP1__40.mp3"], Names(MusicFolder));
+    }
+
+    [Fact]
+    public void ExtractedThemeFilenamesIncludeOverlapAndSpoilerMetadata()
+    {
+        var (downloader, _) = CreateDownloader(HttpStatusCode.OK);
+        using var _d = downloader;
+        var theme = Theme(
+            1,
+            ThemeType.OP,
+            Entry(11, 1, "Show-OP1", "Show-OP1", overlap: OverlapType.Transition, spoiler: true),
+            Entry(12, 2, "Show-OP1v2", "Show-OP1", overlap: OverlapType.Over));
+        var flattenedThemes = theme.Entries.Select(entry =>
+        {
+            var video = Assert.Single(entry.Videos);
+            return new FlattenedTheme(1, theme, entry, video, video.Audio);
+        }).ToArray();
+        var extractLinks = typeof(AnimeThemesDownloader).GetMethod("ExtractLinks", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        var audioLinks = (IEnumerable<(string Url, string Filepath)>)extractLinks.Invoke(
+            downloader,
+            [MediaType.Audio, flattenedThemes, new MediaTypeConfiguration { Volume = 0.4 }])!;
+        var videoLinks = (IEnumerable<(string Url, string Filepath)>)extractLinks.Invoke(
+            downloader,
+            [MediaType.Video, flattenedThemes, new MediaTypeConfiguration { Volume = 0.4 }])!;
+
+        Assert.Equal(Path.Combine("theme-music", "Show-OP1-TRANS-SPOILER__40.mp3"), Assert.Single(audioLinks).Filepath);
+        Assert.Equal(
+            [
+                Path.Combine("backdrops", "Show-OP1-TRANS-SPOILER__40.webm"),
+                Path.Combine("backdrops", "Show-OP1v2-OVER__40.webm"),
+            ],
+            videoLinks.Select(it => it.Filepath));
     }
 
     [Fact]
@@ -237,7 +530,7 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
             Theme(2, ThemeType.ED, Entry(21, 1, "Show-ED1", "Show-ED1", overlap: OverlapType.Over)));
         await downloader.HandleAsync(series, [anime], config, CancellationToken.None);
 
-        Assert.Equal(fallback ? ["Show-OP1__40.mp3"] : [], Names(MusicFolder));
+        Assert.Equal(fallback ? ["Show-OP1-TRANS__40.mp3"] : [], Names(MusicFolder));
     }
 
     [Fact]
@@ -368,17 +661,45 @@ public sealed class AnimeThemesDownloaderTests : IDisposable
             => targetMethod?.Name == "get_EncoderPath" ? EncoderPath : throw new NotSupportedException(targetMethod?.Name);
     }
 
-    private sealed class MediaFactory(List<string> requests, HttpStatusCode status) : IHttpClientFactory
+    private sealed class MediaFactory(List<string> requests, HttpStatusCode status, string[] apiResponseBodies) : IHttpClientFactory
     {
-        public HttpClient CreateClient(string name) => new(new Handler(requests, status));
+        public HttpClient CreateClient(string name)
+            => new(new Handler(requests, status, name == "AnimeThemes" ? GetNextApiResponseBody : null))
+            {
+                BaseAddress = new Uri("https://example.test"),
+            };
 
-        private sealed class Handler(List<string> requests, HttpStatusCode status) : HttpMessageHandler
+        private int _apiResponseIndex;
+
+        private string? GetNextApiResponseBody()
+        {
+            lock (apiResponseBodies)
+            {
+                if (_apiResponseIndex >= apiResponseBodies.Length)
+                {
+                    return null;
+                }
+
+                return apiResponseBodies[_apiResponseIndex++];
+            }
+        }
+
+        private sealed class Handler(
+            List<string> requests,
+            HttpStatusCode status,
+            Func<string?>? getApiResponseBody) : HttpMessageHandler
         {
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 lock (requests)
                 {
                     requests.Add(request.RequestUri!.ToString());
+                }
+
+                var apiResponseBody = getApiResponseBody?.Invoke();
+                if (apiResponseBody is not null)
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(apiResponseBody) });
                 }
 
                 return Task.FromResult(new HttpResponseMessage(status) { Content = new ByteArrayContent([1, 2, 3]) });
