@@ -8,6 +8,14 @@
     "owner": "JohnnyTaxs",
     "versions": [
       {
+        "checksum": "9925ef9f70fdbce471795f36be6721bd",
+        "changelog": "- fix: related anime are matched through AniBridge placements in the same TVDB show\n- fix: related anime titles handle (TV), release-year suffixes and alternate 1/2 spellings\n- fix: include mapped ONA seasons and add missing season markers to downloaded theme filenames\n- fix: downloaded theme filenames preserve overlap and spoiler labels",
+        "targetAbi": "12.2.0.0",
+        "sourceUrl": "https://github.com/JohnnyTaxs/jellyfin-plugin-animethemes/releases/download/v8.4.1/animethemes_8.4.1.0.zip",
+        "timestamp": "2026-12-28T11:58:11Z",
+        "version": "8.4.1.0"
+      },
+      {
         "checksum": "f8f95c5f0e9929aed96ea3e80dfcc2fd",
         "changelog": "- feat: option to use themes that fade into the episode when no other theme passes the filters",
         "targetAbi": "12.2.0.0",
